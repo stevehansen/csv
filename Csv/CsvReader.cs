@@ -297,11 +297,14 @@ namespace Csv
 
         private static char AutoDetectSeparator(SpanText sampleLine)
         {
-            // NOTE: Try simple 'detection' of possible separator
+            // NOTE: Try simple 'detection' of possible separator, ignoring characters inside quoted values
+            var inQuotes = false;
             // ReSharper disable once ForeachCanBePartlyConvertedToQueryUsingAnotherGetEnumerator
             foreach (var ch in sampleLine)
             {
-                if (ch == ';' || ch == '\t')
+                if (ch == '"')
+                    inQuotes = !inQuotes;
+                else if (!inQuotes && (ch == ';' || ch == '\t'))
                     return ch;
             }
 

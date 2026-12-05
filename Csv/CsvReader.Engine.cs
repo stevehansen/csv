@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 
 #if NET8_0_OR_GREATER
@@ -244,7 +243,7 @@ namespace Csv
             where TFactory : struct, IRowFactory<TRow>
             where TRow : class
         {
-            Debug.Assert(options.Splitter == null, "CsvOptions cannot be reused across enumerations. Create a new instance.");
+            options = options.CloneForEnumeration();
 
             var index = 0;
             MemoryText[]? headers = null;
@@ -264,10 +263,10 @@ namespace Csv
                     InitializeOptions(line.AsSpan(), options);
                     var skipInitialLine = options.HeaderMode == HeaderMode.HeaderPresent;
 
-                    // HeaderAbsent + multiline: complete the first data line before deriving column count,
-                    // otherwise the headers are sized to a partial record. The yield loop below detects this
-                    // case via index == RowsToSkip + 1 and skips its own multiline pass to avoid double-reading.
-                    if (!skipInitialLine && options.AllowNewLineInEnclosedFieldValues)
+                    // Multiline: complete the first record before deriving headers, otherwise they are built
+                    // from a partial record. In HeaderAbsent mode that record is also the first data line; the
+                    // yield loop below detects it via index == RowsToSkip + 1 and skips its own multiline pass.
+                    if (options.AllowNewLineInEnclosedFieldValues)
                     {
                         rawSplit = options.Splitter.Split(line, options);
 
@@ -345,7 +344,7 @@ namespace Csv
             where TFactory : struct, IRowFactory<TRow>
             where TRow : class
         {
-            Debug.Assert(options.Splitter == null, "CsvOptions cannot be reused across enumerations. Create a new instance.");
+            options = options.CloneForEnumeration();
 
             var index = 0;
             MemoryText[]? headers = null;
@@ -370,10 +369,10 @@ namespace Csv
                     InitializeOptions(line.AsSpan(), options);
                     var skipInitialLine = options.HeaderMode == HeaderMode.HeaderPresent;
 
-                    // HeaderAbsent + multiline: complete the first data line before deriving column count,
-                    // otherwise the headers are sized to a partial record. The yield loop below detects this
-                    // case via index == RowsToSkip + 1 and skips its own multiline pass to avoid double-reading.
-                    if (!skipInitialLine && options.AllowNewLineInEnclosedFieldValues)
+                    // Multiline: complete the first record before deriving headers, otherwise they are built
+                    // from a partial record. In HeaderAbsent mode that record is also the first data line; the
+                    // yield loop below detects it via index == RowsToSkip + 1 and skips its own multiline pass.
+                    if (options.AllowNewLineInEnclosedFieldValues)
                     {
                         rawSplit = options.Splitter.Split(line, options);
 
