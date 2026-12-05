@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Multiline quoted fields split into separate rows when an escaped quote (`""` or `\"`) was followed by more text before the line break
+- Multiline quoted headers not joined in `HeaderPresent` mode
+- With `AllowBackSlashToEscapeQuote`, an escaped backslash before the closing quote (`"a\\",b`) swallowing the next column
+- Separator auto-detection picking `;` or tab from inside a quoted value (e.g. `"Name;Alias",Age`)
+- `CsvOptions` can now be reused and read results re-enumerated: each enumeration works on its own copy, so a detected separator no longer carries over to later inputs (previously a `Debug.Assert`)
+
 ## [3.0.0] - 2026-11-02
 
 ### Changed
@@ -15,11 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed the stale `NetStandardImplicitPackageVersion` 1.6.0 pin; it broke the `netstandard2.0` build once NuGet package pruning kicked in for `net10.0`
 
 ### Fixed
-- Multiline quoted fields split into separate rows when an escaped quote (`""` or `\"`) was followed by more text before the line break
-- Multiline quoted headers not joined in `HeaderPresent` mode
-- With `AllowBackSlashToEscapeQuote`, an escaped backslash before the closing quote (`"a\\",b`) swallowing the next column
-- Separator auto-detection picking `;` or tab from inside a quoted value (e.g. `"Name;Alias",Age`)
-- `CsvOptions` can now be reused and read results re-enumerated: each enumeration works on its own copy, so a detected separator no longer carries over to later inputs (previously a `Debug.Assert`)
 - ReadFromStreamAsync and ReadFromTextAsync dropping cancellation tokens when consumed with .WithCancellation(ct)
   - Async enumerator implementations now carry [EnumeratorCancellation] and forward tokens to the underlying reader engine
 - `CsvWriter` not quoting fields that contain a bare carriage return (`\r`)
