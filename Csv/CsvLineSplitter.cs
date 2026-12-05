@@ -26,94 +26,92 @@ namespace Csv
 
         public static bool IsUnterminatedQuotedValue(SpanText value, CsvOptions options)
         {
-            if (value.Length == 0 || !options.AllowEnclosedFieldValues)
-                return false;
-
-            // When TrimData is set, the splitter accepts a quote opening after leading
-            // whitespace (see Split below). Apply the same leniency here so multiline
-            // detection agrees with the splitter — otherwise a field like ` "foo` would
-            // be split as quoted but considered terminated, dropping the continuation.
-            var start = 0;
-            if (options.TrimData)
-            {
-                while (start < value.Length && IsWhitespace(value[start]))
-                    start++;
-
-                if (start >= value.Length)
-                    return false;
-            }
-
-            char quoteChar;
-            if (value[start] == '"')
-            {
-                quoteChar = '"';
-            }
-            else if (options.AllowSingleQuoteToEncloseFieldValues && value[start] == '\'')
-            {
-                quoteChar = '\'';
-            }
-            else
-            {
-                return false;
-            }
-
-#if NET8_0_OR_GREATER
-            return IsUnterminatedQuotedValueCore(value[(start + 1)..], quoteChar, options.AllowBackSlashToEscapeQuote, options.AllowNewLineInEnclosedFieldValues);
-#else
-            return IsUnterminatedQuotedValueCore(value.Substring(start + 1), quoteChar, options.AllowBackSlashToEscapeQuote, options.AllowNewLineInEnclosedFieldValues);
-#endif
+            var scanner = new RecordScanner(options);
+            scanner.Feed(value);
+            return scanner.IsInsideQuotes;
         }
 
-        private static bool IsWhitespace(char ch) => ch == ' ' || ch == '\t';
+        // Matches the whitespace string.Trim removes, so TrimData treats a field the same way when
+        // deciding whether a quote opens it and when trimming the value afterwards.
+        private static bool IsWhitespace(char ch) => char.IsWhiteSpace(ch);
 
-        // A quote may open a quoted field either at the literal field start or, when
-        // TrimData is set, after any run of leading whitespace. This matches the
-        // user-visible promise of TrimData: surrounding whitespace doesn't break the
-        // structure of a quoted field (issue #71).
-        private static bool IsAtFieldOpen(SpanText span, int start, int i, bool trimData)
+        /// <summary>
+        /// Tracks whether a record, fed to it in pieces, ends inside a quoted value — that is, whether
+        /// the next physical line continues it. It applies the same quoting rules as <see cref="Split"/>
+        /// and keeps its state between pieces, so a record of n characters is scanned in O(n) however
+        /// many lines it spans.
+        /// </summary>
+        internal struct RecordScanner
         {
-            if (i == start)
-                return true;
+            private readonly char separator;
+            private readonly bool allowQuotes;
+            private readonly bool allowSingleQuote;
+            private readonly bool allowBackslashEscape;
+            private readonly bool trimData;
 
-            if (!trimData)
-                return false;
+            private bool inQuotes;
+            private char quoteChar;
+            private bool fieldHasContent; // a quote can no longer open the current field
+            private bool pendingQuote;    // inside quotes, saw quoteChar: an escape if the next char is quoteChar too
+            private bool pendingBackslash; // inside quotes, saw '\': the next char is escaped if it is quoteChar or '\'
 
-            for (var k = start; k < i; k++)
+            public RecordScanner(CsvOptions options)
             {
-                if (!IsWhitespace(span[k]))
-                    return false;
+                separator = options.Separator;
+                allowQuotes = options.AllowEnclosedFieldValues;
+                allowSingleQuote = allowQuotes && options.AllowSingleQuoteToEncloseFieldValues;
+                allowBackslashEscape = options.AllowBackSlashToEscapeQuote;
+                trimData = options.TrimData;
+                inQuotes = false;
+                quoteChar = '\0';
+                fieldHasContent = false;
+                pendingQuote = false;
+                pendingBackslash = false;
             }
 
-            return true;
-        }
+            public bool IsInsideQuotes => inQuotes && !pendingQuote;
 
-        private static bool IsUnterminatedQuotedValueCore(SpanText value, char quoteChar, bool allowBackslashEscape, bool allowNewLineInEnclosedFieldValues)
-        {
-#if NET8_0_OR_GREATER
-            var span = value;
-#else
-            var span = value;
-#endif
-            // Scan forward with the same escape rules as Split: the value is terminated as soon
-            // as an unescaped closing quote is found (anything after it is malformed but closed).
-            var i = 0;
-            while (i < span.Length)
+            public void Feed(SpanText text)
             {
-                var ch = span[i];
-                if (IsBackslashEscape(span, i, quoteChar, allowBackslashEscape))
-                    i += 2;
-                else if (ch == quoteChar)
+                for (var i = 0; i < text.Length; i++)
                 {
-                    if (i + 1 < span.Length && span[i + 1] == quoteChar)
-                        i += 2; // "" is an escaped quote
-                    else
-                        return false;
-                }
-                else
-                    i++;
-            }
+                    var ch = text[i];
 
-            return true;
+                    if (pendingBackslash)
+                    {
+                        pendingBackslash = false;
+                        if (ch == quoteChar || ch == '\\')
+                            continue;
+                    }
+
+                    if (pendingQuote)
+                    {
+                        pendingQuote = false;
+                        if (ch == quoteChar)
+                            continue; // "" is an escaped quote
+
+                        inQuotes = false;
+                        fieldHasContent = true;
+                    }
+
+                    if (inQuotes)
+                    {
+                        if (ch == quoteChar)
+                            pendingQuote = true;
+                        else if (allowBackslashEscape && ch == '\\')
+                            pendingBackslash = true;
+                    }
+                    else if (ch == separator)
+                        fieldHasContent = false;
+                    else if (!fieldHasContent && allowQuotes && (ch == '"' || (allowSingleQuote && ch == '\'')))
+                    {
+                        inQuotes = true;
+                        quoteChar = ch;
+                    }
+                    else if (!trimData || !IsWhitespace(ch))
+                        fieldHasContent = true;
+                }
+            }
         }
 
         // With backslash escaping on, \" is an escaped quote and \\ an escaped backslash
@@ -143,6 +141,11 @@ namespace Csv
             var start = 0;
             var inQuotes = false;
             char quoteChar = '\0';
+            // A quote opens a field only at its start or, with TrimData, after leading whitespace.
+            // Once the field has other content no later quote can open it; checkedUpTo remembers how
+            // far the leading whitespace was already verified, so each field is scanned only once.
+            var fieldHasContent = false;
+            var checkedUpTo = 0;
 
             var i = 0;
             while (i < span.Length)
@@ -164,7 +167,10 @@ namespace Csv
                     else
                     {
                         if (ch == quoteChar)
+                        {
                             inQuotes = false;
+                            fieldHasContent = true;
+                        }
                         i++;
                     }
                 }
@@ -191,11 +197,19 @@ namespace Csv
                         values[count++] = line.Substring(start, i - start);
 #endif
                         start = i + 1;
+                        fieldHasContent = false;
+                        checkedUpTo = start;
                     }
-                    else if (allowQuotes && (ch == '"' || (allowSingleQuote && ch == '\'')) && IsAtFieldOpen(span, start, i, trimData))
+                    else if (allowQuotes && (ch == '"' || (allowSingleQuote && ch == '\'')) && !fieldHasContent)
                     {
-                        inQuotes = true;
-                        quoteChar = ch;
+                        for (; checkedUpTo < i && !fieldHasContent; checkedUpTo++)
+                            fieldHasContent = !trimData || !IsWhitespace(span[checkedUpTo]);
+
+                        if (!fieldHasContent)
+                        {
+                            inQuotes = true;
+                            quoteChar = ch;
+                        }
                     }
 
                     i++;

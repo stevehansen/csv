@@ -100,11 +100,11 @@ The library handles arbitrary caller-supplied data; it stores nothing itself. Se
 
 | ID | Threat | Attack Path | Likelihood | Impact | Score | Control | Mitigation / Status |
 |---|---|---|---|---|---|---|---|
-| D-1 | Unbounded multiline field concatenation | With `AllowNewLineInEnclosedFieldValues = true`, a single unterminated opening quote causes the engine to concatenate every subsequent line (`source.Concat(line, ...)`) and re-split the growing record on each iteration (`CsvReader.Engine.cs` multiline loops), producing O(n²) memory and CPU. The engine only stops at EOF; there is no limit on lines or total field size. | 3 | 3 | **9** | Infra: input size limits at ingress (ASVS DoS coverage thin); recommended library-level cap | Open - no configurable max field size or max lines per field. Survived the unified-engine refactor (#118/#121); the split-cache priming (#120/#125) avoids one redundant final split but does not bound the blowup. |
+| D-1 | Unbounded multiline field concatenation | With `AllowNewLineInEnclosedFieldValues = true`, a single unterminated opening quote causes the engine to append every subsequent line to one record until EOF; there is no limit on lines or total field size, so memory grows with the input. Previously each appended line re-concatenated and re-scanned the whole record (O(n²) memory and CPU). | 3 | 2 | 6 | Infra: input size limits at ingress (ASVS DoS coverage thin); recommended library-level cap | Partially mitigated (2026) - the engine now builds the record in a `StringBuilder` and a resumable quote scanner (`CsvLineSplitter.RecordScanner`) reads each line once, so cost is linear in the input. Still open: no configurable max field size or max lines per field. |
 | D-2 | Large column count from crafted input | A single line with thousands of separators creates a large `List<MemoryText>` and corresponding header/value arrays. With `ValidateColumnCount` off (default), each row independently allocates arrays. | 2 | 3 | 6 | Infra: input size limits; ASVS V2 Validation | Partially mitigated - `ValidateColumnCount` can catch mismatched rows but not the initial explosion. |
 | D-3 | `SkipRow` delegate on every row | The `SkipRow` delegate is invoked for every row; expensive caller-supplied logic slows parsing. Caller-controlled, not attacker-controlled (unless the delegate depends on input). | 1 | 2 | 2 | N/A (caller code) | Accepted - caller responsibility. |
-| D-4 | `CsvBufferWriter` unbounded growth | `EnsureCapacity` caps each individual buffer at `MaxBufferSize`, but the `_buffers` list is unbounded; writing very large CSV data consumes memory without limit. | 2 | 3 | 6 | Infra: output size limits (ASVS DoS coverage thin) | Open - no total memory limit across all buffers. |
-| D-5 | Regex-free but O(n) per-field scanning | Regex was eliminated in favor of manual scanning, removing regex-based ReDoS. `IsUnterminatedQuotedValue` scans the full field length - linear, not exponential. | 1 | 2 | 2 | ASVS V2 Validation | Mitigated - linear complexity is acceptable. |
+| D-4 | `CsvBufferWriter` unbounded growth | `EnsureCapacity` sizes new buffers up to `MaxBufferSize` (a single larger request gets a buffer of exactly that size), but the `_buffers` list is unbounded; writing very large CSV data consumes memory without limit. | 2 | 3 | 6 | Infra: output size limits (ASVS DoS coverage thin) | Open - no total memory limit across all buffers. (2026: an unused pooled buffer is no longer dropped without being returned to the pool, and use after `Dispose` throws.) |
+| D-5 | Regex-free but O(n) per-field scanning | Regex was eliminated in favor of manual scanning, removing regex-based ReDoS. `IsUnterminatedQuotedValue` scans the full field length - linear, not exponential. | 1 | 2 | 2 | ASVS V2 Validation | Mitigated - linear complexity is acceptable. (2026: with `TrimData`, a field full of quotes was re-scanned at every quote, O(n²); the splitter now scans each field once.) |
 
 ### E - Elevation of Privilege
 
@@ -119,16 +119,14 @@ The library handles arbitrary caller-supplied data; it stores nothing itself. Se
 
 ### High Priority Threats (score >= 8)
 
-| ID | Threat | Score | Status |
-|---|---|---|---|
-| D-1 | Unbounded multiline field concatenation | 9 | Open - no max field size / max lines per field |
+None. D-1 (previously 9) dropped to 6 once multiline records became linear; it stays open for the missing size cap.
 
 ### Residual Risks
 
 | Score band | Count | IDs |
 |---|---|---|
-| High (>= 8) | 1 | D-1 |
-| Medium (5-7) | 4 | I-1, D-2, D-4, E-1 |
+| High (>= 8) | 0 | - |
+| Medium (5-7) | 5 | I-1, D-1, D-2, D-4, E-1 |
 | Low (2-4) | 9 | S-1, S-2, T-1, T-2, T-3, I-2, D-3, D-5, E-2 |
 | Informational (1) | 2 | R-1, I-3 |
 | Resolved | 2 | T-4, T-5 |
@@ -141,8 +139,8 @@ The library handles arbitrary caller-supplied data; it stores nothing itself. Se
 |---|---|
 | Output encoding | RFC 4180 quoting in `CsvWriter` and `CsvBufferWriter`: fields containing quotes, the separator, `'`, `\n`, or `\r` are quoted; embedded quotes doubled. Writers aligned on bare-`\r` handling by #128 (T-4). |
 | Input validation | `ValidateColumnCount` (opt-in), `AutoRenameHeaders = false` strict duplicate detection (opt-in), explicit `Separator` to bypass auto-detection. |
-| Memory hygiene | `CsvMemoryOptions.ClearBuffers` (opt-in) clears pooled buffers; `MaxBufferSize` caps individual buffer size. |
-| DoS resistance | Regex-free linear scanning (no ReDoS); multiline fields opt-in. Gap: no total field-size / line-count cap (D-1) and no total writer memory cap (D-4). |
+| Memory hygiene | `CsvMemoryOptions.ClearBuffers` (opt-in) clears pooled buffers on every return to the pool; `MaxBufferSize` caps buffer growth (one oversized write gets a buffer of exactly its size). |
+| DoS resistance | Regex-free linear scanning (no ReDoS); multiline fields opt-in. Multiline records are built in linear time. Gap: no total field-size / line-count cap (D-1) and no total writer memory cap (D-4). |
 | Safe defaults | Multiline fields, backslash escapes, and single-quote enclosure all default off; enclosed values default on per RFC 4180. |
 
 ---
@@ -151,7 +149,7 @@ The library handles arbitrary caller-supplied data; it stores nothing itself. Se
 
 ### For Library Maintainers
 
-1. **D-1**: Consider adding a configurable maximum field size or maximum lines per multiline field to `CsvOptions` (e.g., `MaxFieldLength`, `MaxLinesPerField`). This would protect against quadratic blowup from unterminated quotes.
+1. **D-1**: Consider adding a configurable maximum field size or maximum lines per multiline field to `CsvOptions` (e.g., `MaxFieldLength`, `MaxLinesPerField`). This would bound memory use from unterminated quotes (the cost is already linear).
 2. **I-1**: Consider documenting the security implications of `ClearBuffers = false` more prominently, or changing the default to `true` for security-sensitive scenarios.
 3. **D-4**: Consider adding a total memory limit to `CsvBufferWriter` (sum of all buffer sizes) and throwing when exceeded.
 
@@ -173,7 +171,7 @@ The library handles arbitrary caller-supplied data; it stores nothing itself. Se
 |---|---|---|---|
 | v1 | 2026-02-20 | `80356b8` | Initial threat model (17 threats). |
 | v2 | 2026-07-07 | `b04efcc` | T-4 (bare `\r` writer inconsistency) resolved by #128. Added T-5 (stale separator via `CsvOptions` reuse - engine guards reuse with `Debug.Assert` only). Re-validated all threats against the unified read engine (#118/#121) and `CsvLine<TPolicy>` consolidation (#132/#133): D-1, D-4, I-1, T-1, T-2, T-3, E-1 confirmed still present. Backfilled Likelihood x Impact scoring and ASVS 5.0 control citations for every threat; added Risk Summary bands, Security Controls Summary, Review History, and References sections. |
-| v3 | 2026-12-05 | `baa1ca7` | T-5 resolved: each read enumeration clones `CsvOptions`, so reuse no longer carries a detected separator to later inputs. Separator auto-detection now ignores `;`/tab inside quoted values. |
+| v3 | 2026-12-05 | `baa1ca7` | T-5 resolved: each read enumeration clones `CsvOptions`, so reuse no longer carries a detected separator to later inputs. Separator auto-detection now ignores `;`/tab inside quoted values. D-1 lowered to 6 (multiline records now linear; size cap still missing). D-5 note: `TrimData` quote re-scan fixed. D-4/I-1: `CsvBufferWriter` returns every pooled buffer with `ClearBuffers` and rejects use after `Dispose`. |
 
 ---
 

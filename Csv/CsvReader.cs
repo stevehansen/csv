@@ -2,10 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 #if NET8_0_OR_GREATER
 using System.Runtime.CompilerServices;
-using System.Threading;
 using System.Threading.Tasks;
 using MemoryText = System.ReadOnlyMemory<char>;
 using SpanText = System.ReadOnlySpan<char>;
@@ -343,45 +343,45 @@ namespace Csv
 #endif
             }
 
-            // New behavior: auto-rename duplicates and empty headers
-            var headerLookup = new Dictionary<string, int>(options.Comparer ?? StringComparer.Ordinal);
-            var headerCounts = new Dictionary<string, int>(options.Comparer ?? StringComparer.Ordinal);
+            // New behavior: auto-rename duplicates and empty headers ("A,A" -> A, A2; empty -> Empty, Empty2).
+            // A generated name never takes a name that appears as a header in the file, so "A,A,A2" -> A, A3, A2.
+            var comparer = options.Comparer ?? StringComparer.Ordinal;
+            var headerLookup = new Dictionary<string, int>(comparer);
+            var headerCounts = new Dictionary<string, int>(comparer);
+            var reserved = new HashSet<string>(comparer);
+            foreach (var header in headers)
+            {
+                var text = header.AsString();
+                if (!string.IsNullOrWhiteSpace(text))
+                    reserved.Add(text);
+            }
 
             for (var i = 0; i < headers.Length; i++)
             {
-                var headerText = headers[i].AsString();
+                var original = headers[i].AsString();
+                var isEmpty = string.IsNullOrWhiteSpace(original);
+                var baseName = isEmpty ? "Empty" : original;
+                var name = baseName;
 
-                // Replace empty headers with "Empty"
-                if (string.IsNullOrWhiteSpace(headerText))
+                if (headerLookup.ContainsKey(name) || (isEmpty && reserved.Contains(name)))
                 {
-                    headerText = "Empty";
-                }
+                    headerCounts.TryGetValue(baseName, out var count);
+                    if (count < 1)
+                        count = 1;
 
-                // Check if we've seen this header before
-                if (headerCounts.TryGetValue(headerText, out var count))
-                {
-                    // Increment the count and create a unique name
-                    count++;
-                    headerCounts[headerText] = count;
-                    var uniqueName = $"{headerText}{count}";
-
-                    // Update the header in the array
-                    headers[i] = uniqueName.AsMemory();
-                    headerLookup[uniqueName] = i;
-                }
-                else
-                {
-                    // First occurrence of this header
-                    headerCounts[headerText] = 1;
-
-                    // Update the header in the array if it was empty
-                    if (headers[i].AsString() != headerText)
+                    do
                     {
-                        headers[i] = headerText.AsMemory();
-                    }
+                        count++;
+                        name = $"{baseName}{count}";
+                    } while (headerLookup.ContainsKey(name) || reserved.Contains(name));
 
-                    headerLookup[headerText] = i;
+                    headerCounts[baseName] = count;
                 }
+
+                if (name != original)
+                    headers[i] = name.AsMemory();
+
+                headerLookup[name] = i;
             }
 
             return headerLookup;
@@ -421,7 +421,12 @@ namespace Csv
                             str = str.Unescape('\\', '"');
                     }
                     else if (options.AllowSingleQuoteToEncloseFieldValues && span[0] == '\'' && span[^1] == '\'')
-                        str = str[1..^1];
+                    {
+                        str = str[1..^1].Unescape('\'', '\'');
+
+                        if (options.AllowBackSlashToEscapeQuote)
+                            str = str.Unescape('\\', '\'');
+                    }
 #else
                     if (str[0] == '"' && str[str.Length - 1] == '"')
                     {
@@ -431,7 +436,12 @@ namespace Csv
                             str = str.Replace("\\\"", "\"");
                     }
                     else if (options.AllowSingleQuoteToEncloseFieldValues && str[0] == '\'' && str[str.Length - 1] == '\'')
-                        str = str.Substring(1, str.Length - 2);
+                    {
+                        str = str.Substring(1, str.Length - 2).Replace("''", "'");
+
+                        if (options.AllowBackSlashToEscapeQuote)
+                            str = str.Replace("\\'", "'");
+                    }
 #endif
                 }
 
@@ -492,19 +502,33 @@ namespace Csv
             }
             ICsvLine SubLine(ICsvLine line, int start, int length)
             {
-                MemoryText[] headers;
-                if (length < 0 || start + length >= line.ColumnCount)
-                    headers = line.Headers.Skip(start).Select(x=>x.AsMemory()).ToArray();
-                else
-                    headers = line.Headers.Skip(start).Take(length).Select(x=>x.AsMemory()).ToArray();
-                MemoryText[] values = headers.Select(x => line[x.ToString()].AsMemory()).ToArray();
-                Dictionary<string, int> map = Enumerable.Range(0, headers.Length).ToDictionary(x => headers[x].ToString());
+                var selected = line.Headers.Skip(start);
+                if (length >= 0)
+                    selected = selected.Take(length);
+
+                var headers = selected.Select(x => x.AsMemory()).ToArray();
+                // A short source row gives a short block row (LineHasColumn false) instead of throwing here
+                var sourceValues = line.Values;
+                var values = sourceValues.Skip(start).Take(Math.Max(0, Math.Min(headers.Length, sourceValues.Length - start))).Select(x => x.AsMemory()).ToArray();
+
+                // Keep the source row's header comparer and missing-column behavior
+                var options = (line as IHasOptions)?.Options.CloneForEnumeration() ?? new CsvOptions();
+                var map = new Dictionary<string, int>(options.Comparer ?? StringComparer.Ordinal);
+                for (var i = 0; i < headers.Length; i++)
+                    map[headers[i].AsString()] = i;
+
+                // The block's fields are the selected values, not a re-split of the source's raw text
 #if NET8_0_OR_GREATER
-                return new CsvLine<DefaultTrimSplit>(headers, map, line.Index, line.Raw.AsMemory(), line.Raw, new CsvOptions()) { parsedValues = values };
+                return new CsvLine<DefaultTrimSplit>(headers, map, line.Index, line.Raw.AsMemory(), line.Raw, options) { parsedValues = values, rawFields = values };
 #else
-                return new CsvLine<DefaultTrimSplit>(headers, map, line.Index, line.Raw, line.Raw, new CsvOptions()) { parsedValues = values };
+                return new CsvLine<DefaultTrimSplit>(headers, map, line.Index, line.Raw, line.Raw, options) { parsedValues = values, rawFields = values };
 #endif
             }
+        }
+
+        internal interface IHasOptions
+        {
+            CsvOptions Options { get; }
         }
         internal interface ITrimSplit
         {
@@ -532,7 +556,7 @@ namespace Csv
         // Headers/Values/Raw/this[] collide only by return type (string vs ReadOnlyMemory<char>), so the
         // memory-typed faces below are explicit interface implementations. Backing store is always MemoryText.
         internal sealed class CsvLine<TPolicy> :
-                ICsvLine
+                ICsvLine, IHasOptions
 #if NET8_0_OR_GREATER
                 , ICsvLineSpan, ICsvLineFromMemory
 #endif
@@ -563,6 +587,8 @@ namespace Csv
 
             public int Index { get; }
 
+            public CsvOptions Options => options;
+
             public string Raw => rawString ??= rawMemory.ToString();
 
             public int ColumnCount => ParsedValues.Length;
@@ -591,7 +617,9 @@ namespace Csv
             {
                 get
                 {
-                    if (parsedValues == null)
+                    // Volatile: a reader that sees the array must also see the trimmed values written into it
+                    var values = Volatile.Read(ref parsedValues);
+                    if (values == null)
                     {
                         var raw = RawFields;
 
@@ -601,12 +629,16 @@ namespace Csv
                         // Trim mutates raw in place, so concurrent readers of one row must not trim (unescape) it twice
                         lock (raw)
                         {
-                            if (parsedValues == null)
-                                parsedValues = policy.Trim(raw, options);
+                            values = parsedValues;
+                            if (values == null)
+                            {
+                                values = policy.Trim(raw, options);
+                                Volatile.Write(ref parsedValues, values);
+                            }
                         }
                     }
 
-                    return parsedValues;
+                    return values;
                 }
             }
 
@@ -737,7 +769,12 @@ namespace Csv
                             str = str.Unescape('\\', '"');
                     }
                     else if (options.AllowSingleQuoteToEncloseFieldValues && span[0] == '\'' && span[^1] == '\'')
-                        str = str.Slice(1, str.Length - 2);
+                    {
+                        str = str.Slice(1, str.Length - 2).Unescape('\'', '\'');
+
+                        if (options.AllowBackSlashToEscapeQuote)
+                            str = str.Unescape('\\', '\'');
+                    }
                 }
 
                 trimmed[i] = str;

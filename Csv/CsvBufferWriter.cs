@@ -66,12 +66,17 @@ namespace Csv
         {
             if (!skipHeaderRow && headers.Length > 0)
             {
-                WriteRow(headers, separator);
+                WriteRow(headers, headers.Length, separator);
             }
 
+            // Like CsvWriter.Write: every row has the header's column count (or the first row's when there are
+            // no headers), padding short rows with empty cells and dropping extra cells.
+            var columnCount = headers.Length > 0 ? headers.Length : -1;
             foreach (var row in rows)
             {
-                WriteRow(row.AsSpan(), separator);
+                if (columnCount < 0)
+                    columnCount = row.Length;
+                WriteRow(row, columnCount, separator);
             }
         }
 
@@ -80,16 +85,20 @@ namespace Csv
         /// </summary>
         /// <param name="cells">The row cells.</param>
         /// <param name="separator">The column separator character.</param>
-        public void WriteRow(ReadOnlySpan<ReadOnlyMemory<char>> cells, char separator = ',')
+        public void WriteRow(ReadOnlySpan<ReadOnlyMemory<char>> cells, char separator = ',') =>
+            WriteRow(cells, cells.Length, separator);
+
+        private void WriteRow(ReadOnlySpan<ReadOnlyMemory<char>> cells, int columnCount, char separator)
         {
-            for (int i = 0; i < cells.Length; i++)
+            for (int i = 0; i < columnCount; i++)
             {
                 if (i > 0)
                 {
                     Write(separator);
                 }
 
-                WriteCell(cells[i].Span, separator);
+                var cell = i < cells.Length ? cells[i].Span : default;
+                WriteCell(cell, separator, CsvWriter.MustQuoteForReader(cell, i, columnCount));
             }
 
             Write(Environment.NewLine);
@@ -101,10 +110,13 @@ namespace Csv
         /// <param name="cell">The cell content.</param>
         /// <param name="separator">The column separator character.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void WriteCell(ReadOnlySpan<char> cell, char separator = ',')
+        public void WriteCell(ReadOnlySpan<char> cell, char separator = ',') => WriteCell(cell, separator, forceQuote: false);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void WriteCell(ReadOnlySpan<char> cell, char separator, bool forceQuote)
         {
             var needsQuoteEscape = cell.Contains('"');
-            var needsQuoting = cell.Contains(separator) || cell.IndexOfAny(QuoteTriggerChars) >= 0;
+            var needsQuoting = forceQuote || cell.Contains(separator) || cell.IndexOfAny(QuoteTriggerChars) >= 0;
 
             if (needsQuoteEscape || needsQuoting)
             {
@@ -199,7 +211,7 @@ namespace Csv
         /// <param name="count">The number of characters written.</param>
         public void Advance(int count)
         {
-            if (count < 0 || _currentPosition + count > _currentBuffer?.Length)
+            if (count < 0 || _currentPosition + count > (_currentBuffer?.Length ?? 0))
                 throw new ArgumentException("Invalid advance count", nameof(count));
 
             _currentPosition += count;
@@ -278,6 +290,9 @@ namespace Csv
         /// <param name="capacity">The minimum additional capacity required.</param>
         private void EnsureCapacity(int capacity)
         {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(CsvBufferWriter));
+
             if (_currentBuffer != null && _currentPosition + capacity <= _currentBuffer.Length)
                 return;
 
@@ -292,17 +307,23 @@ namespace Csv
                     if (_options.ClearBuffers && trimmed.Length > _currentPosition)
                         Array.Clear(trimmed, _currentPosition, trimmed.Length - _currentPosition);
                     _currentBuffer.AsSpan(0, _currentPosition).CopyTo(trimmed);
-                    _options.CharArrayPool.Return(_currentBuffer);
+                    _options.CharArrayPool.Return(_currentBuffer, _options.ClearBuffers);
                     _currentBuffer = trimmed;
                 }
 
                 _buffers.Add((_currentBuffer, _currentPosition, _currentBufferIsPooled));
             }
+            else if (_currentBuffer != null && _currentBufferIsPooled)
+            {
+                // An empty buffer that is too small is replaced, not kept
+                _options.CharArrayPool.Return(_currentBuffer, _options.ClearBuffers);
+            }
 
-            // Allocate new buffer - use direct allocation for small buffers to reduce memory overhead
+            // Allocate new buffer - use direct allocation for small buffers to reduce memory overhead.
+            // MaxBufferSize caps growth, but a buffer is never smaller than one write needs (IBufferWriter contract).
             var newSize = Math.Max(capacity, _options.InitialBufferSize);
-            newSize = Math.Min(newSize, _options.MaxBufferSize);
-            
+            newSize = Math.Max(Math.Min(newSize, _options.MaxBufferSize), capacity);
+
             if (newSize <= _options.DirectAllocationThreshold)
             {
                 // Use direct allocation for small buffers to avoid ArrayPool overhead
@@ -331,17 +352,19 @@ namespace Csv
             foreach (var (buffer, _, isPooled) in _buffers)
             {
                 if (isPooled)
-                    _options.CharArrayPool.Return(buffer);
+                    _options.CharArrayPool.Return(buffer, _options.ClearBuffers);
             }
 
             if (_currentBuffer != null)
             {
                 if (_currentBufferIsPooled)
-                    _options.CharArrayPool.Return(_currentBuffer);
+                    _options.CharArrayPool.Return(_currentBuffer, _options.ClearBuffers);
                 _currentBuffer = null;
             }
 
             _buffers.Clear();
+            _currentPosition = 0;
+            _totalWritten = 0;
             _disposed = true;
         }
     }
