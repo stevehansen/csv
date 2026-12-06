@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [3.1.0] - 2026-12-06
 
 ### Fixed
-- Multiline quoted fields split into separate rows when an escaped quote (`""` or `\"`) was followed by more text before the line break
+- Multiline quoted fields split into separate rows when an escaped quote (`""` or `\"`) was followed by more text before the line break (#150, fixed in #151 by @molokmax)
 - Multiline quoted headers not joined in `HeaderPresent` mode
 - With `AllowBackSlashToEscapeQuote`, an escaped backslash before the closing quote (`"a\\",b`) swallowing the next column
 - Separator auto-detection picking `;` or tab from inside a quoted value (e.g. `"Name;Alias",Age`)
