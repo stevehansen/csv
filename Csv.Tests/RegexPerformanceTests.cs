@@ -68,12 +68,9 @@ namespace Csv.Tests
                 CsvLineSplitter.IsUnterminatedQuotedValue("\"escaped\\\\\"\"", options);
             }
 
-            // Force garbage collection before test
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            GC.Collect();
-
-            var beforeMemory = GC.GetTotalMemory(true);
+            // Count only this thread's allocations: tests run in parallel (AssemblyInfo), so a
+            // process-wide counter also picks up whatever other tests allocate meanwhile.
+            var beforeMemory = GC.GetAllocatedBytesForCurrentThread();
 
             // Run operations that should not allocate much memory
             for (int i = 0; i < 1000; i++)
@@ -83,7 +80,7 @@ namespace Csv.Tests
                 CsvLineSplitter.IsUnterminatedQuotedValue("\"escaped\\\"\"", options);
             }
 
-            var afterMemory = GC.GetTotalMemory(false);
+            var afterMemory = GC.GetAllocatedBytesForCurrentThread();
             var allocatedMemory = afterMemory - beforeMemory;
 
             Console.WriteLine($"Memory allocated: {allocatedMemory:N0} bytes");
