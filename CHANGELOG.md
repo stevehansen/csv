@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.1.0] - 2026-12-06
 
 ### Fixed
 - Multiline quoted fields split into separate rows when an escaped quote (`""` or `\"`) was followed by more text before the line break
@@ -315,6 +315,7 @@ The library was initially released with comprehensive CSV reading and writing fu
 
 For more details on each release, see the [commit history](https://github.com/stevehansen/csv/commits/master) or visit the [NuGet package page](https://www.nuget.org/packages/Csv/).
 
+[3.1.0]: https://www.nuget.org/packages/Csv/3.1.0
 [3.0.0]: https://www.nuget.org/packages/Csv/3.0.0
 [2.0.245]: https://www.nuget.org/packages/Csv/2.0.245
 [2.0.217]: https://www.nuget.org/packages/Csv/2.0.217
