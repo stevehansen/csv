@@ -7,7 +7,7 @@ namespace Csv
     /// Defines the options that can be passed to customize the reading or writing of csv files.
     /// </summary>
     /// <remarks>
-    /// Do not reuse an instance of <see cref="CsvOptions"/> for multiple reads or writes.
+    /// An instance can be reused for multiple reads; each read detects the separator (when not set) on its own.
     /// </remarks>
     public sealed class CsvOptions
     {
@@ -102,5 +102,9 @@ namespace Csv
 #pragma warning disable 8618
         internal CsvLineSplitter Splitter { get; set; }
 #pragma warning restore 8618
+
+        // Each enumeration resolves the separator and splitter on its own copy, so the caller's
+        // instance can be reused and re-enumerated without carrying state between inputs.
+        internal CsvOptions CloneForEnumeration() => (CsvOptions)MemberwiseClone();
     }
 }

@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
+using System.Text;
 
 #if NET8_0_OR_GREATER
 using System.Buffers;
@@ -22,20 +22,18 @@ namespace Csv
         internal interface ILineSource
         {
             bool TryReadLine(out MemoryText line, out string? lineString);
-            MemoryText Concat(MemoryText head, string newLine, MemoryText tail, out string? combined);
         }
 
 #if NET8_0_OR_GREATER
         internal interface IAsyncLineSource
         {
             ValueTask<(bool ok, MemoryText line, string? lineString)> TryReadLineAsync(CancellationToken ct);
-            MemoryText Concat(MemoryText head, string newLine, MemoryText tail, out string? combined);
         }
 #endif
 
         internal interface IRowFactory<TRow> where TRow : class
         {
-            TRow Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, MemoryText[]? rawSplit, CsvOptions options);
+            TRow Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, CsvOptions options);
         }
 
         internal readonly struct TextReaderLineSource : ILineSource
@@ -65,17 +63,6 @@ namespace Csv
 #endif
                 return true;
             }
-
-            public MemoryText Concat(MemoryText head, string newLine, MemoryText tail, out string? combined)
-            {
-#if NET8_0_OR_GREATER
-                combined = string.Concat(head.Span, newLine.AsSpan(), tail.Span);
-                return combined.AsMemory();
-#else
-                combined = head + newLine + tail;
-                return combined;
-#endif
-            }
         }
 
 #if NET8_0_OR_GREATER
@@ -95,12 +82,6 @@ namespace Csv
                     return (false, default, null);
 
                 return (true, read.AsMemory(), read);
-            }
-
-            public MemoryText Concat(MemoryText head, string newLine, MemoryText tail, out string? combined)
-            {
-                combined = string.Concat(head.Span, newLine.AsSpan(), tail.Span);
-                return combined.AsMemory();
             }
         }
 
@@ -145,12 +126,6 @@ namespace Csv
 
                 return true;
             }
-
-            public MemoryText Concat(MemoryText head, string newLine, MemoryText tail, out string? combined)
-            {
-                combined = string.Concat(head.Span, newLine.AsSpan(), tail.Span);
-                return combined.AsMemory();
-            }
         }
 
         internal struct MemoryReaderLineSource : ILineSource
@@ -177,22 +152,14 @@ namespace Csv
                 line = csv.ReadLine(ref position);
                 return true;
             }
-
-            public MemoryText Concat(MemoryText head, string newLine, MemoryText tail, out string? combined)
-            {
-                combined = null;
-                return StringHelpers.Concat(head, newLine, tail);
-            }
         }
 #endif
 
         internal readonly struct StringRowFactory : IRowFactory<CsvLine<DefaultTrimSplit>>
         {
-            public CsvLine<DefaultTrimSplit> Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, MemoryText[]? rawSplit, CsvOptions options)
+            public CsvLine<DefaultTrimSplit> Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, CsvOptions options)
             {
                 var row = new CsvLine<DefaultTrimSplit>(headers, headerLookup, index, raw, rawString, options);
-                if (rawSplit != null)
-                    row.rawFields = rawSplit;
                 return row;
             }
         }
@@ -200,11 +167,9 @@ namespace Csv
 #if NET8_0_OR_GREATER
         internal readonly struct SpanRowFactory : IRowFactory<CsvLine<DefaultTrimSplit>>
         {
-            public CsvLine<DefaultTrimSplit> Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, MemoryText[]? rawSplit, CsvOptions options)
+            public CsvLine<DefaultTrimSplit> Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, CsvOptions options)
             {
                 var row = new CsvLine<DefaultTrimSplit>(headers, headerLookup, index, raw, rawString, options);
-                if (rawSplit != null)
-                    row.rawFields = rawSplit;
                 return row;
             }
         }
@@ -218,22 +183,18 @@ namespace Csv
                 this.memoryOptions = memoryOptions;
             }
 
-            public CsvLine<OptimizedTrimSplit> Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, MemoryText[]? rawSplit, CsvOptions options)
+            public CsvLine<OptimizedTrimSplit> Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, CsvOptions options)
             {
                 var row = new CsvLine<OptimizedTrimSplit>(headers, headerLookup, index, raw, rawString, options, new OptimizedTrimSplit(memoryOptions));
-                if (rawSplit != null)
-                    row.rawFields = rawSplit;
                 return row;
             }
         }
 
         internal readonly struct MemoryRowFactory : IRowFactory<CsvLine<DefaultTrimSplit>>
         {
-            public CsvLine<DefaultTrimSplit> Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, MemoryText[]? rawSplit, CsvOptions options)
+            public CsvLine<DefaultTrimSplit> Create(MemoryText[] headers, Dictionary<string, int> headerLookup, int index, MemoryText raw, string? rawString, CsvOptions options)
             {
                 var row = new CsvLine<DefaultTrimSplit>(headers, headerLookup, index, raw, rawString, options);
-                if (rawSplit != null)
-                    row.rawFields = rawSplit;
                 return row;
             }
         }
@@ -244,7 +205,7 @@ namespace Csv
             where TFactory : struct, IRowFactory<TRow>
             where TRow : class
         {
-            Debug.Assert(options.Splitter == null, "CsvOptions cannot be reused across enumerations. Create a new instance.");
+            options = options.CloneForEnumeration();
 
             var index = 0;
             MemoryText[]? headers = null;
@@ -257,85 +218,28 @@ namespace Csv
                 if (index <= options.RowsToSkip || options.SkipRow?.Invoke(line, index) == true)
                     continue;
 
-                MemoryText[]? rawSplit = null;
+                if (headers == null || headerLookup == null)
+                    InitializeOptions(line.AsSpan(), options);
+
+                if (options.AllowNewLineInEnclosedFieldValues && ContinuesOnNextLine(line, options, out var scanner))
+                {
+                    var record = new StringBuilder().Append(line);
+                    while (scanner.IsInsideQuotes && source.TryReadLine(out var nextLine, out _))
+                        AppendLine(record, ref scanner, nextLine, options);
+
+                    lineString = record.ToString();
+                    line = lineString.AsMemory();
+                }
 
                 if (headers == null || headerLookup == null)
                 {
-                    InitializeOptions(line.AsSpan(), options);
-                    var skipInitialLine = options.HeaderMode == HeaderMode.HeaderPresent;
+                    headers = CreateHeaders(line, options, out headerLookup);
 
-                    // HeaderAbsent + multiline: complete the first data line before deriving column count,
-                    // otherwise the headers are sized to a partial record. The yield loop below detects this
-                    // case via index == RowsToSkip + 1 and skips its own multiline pass to avoid double-reading.
-                    if (!skipInitialLine && options.AllowNewLineInEnclosedFieldValues)
-                    {
-                        rawSplit = options.Splitter.Split(line, options);
-
-                        while (rawSplit.Length > 0 && CsvLineSplitter.IsUnterminatedQuotedValue(rawSplit[rawSplit.Length - 1].AsSpan(), options))
-                        {
-                            if (!source.TryReadLine(out var nextLine, out _))
-                                break;
-
-                            line = source.Concat(line, options.NewLine, nextLine, out lineString);
-                            rawSplit = options.Splitter.Split(line, options);
-                        }
-                    }
-
-                    headers = skipInitialLine ? GetHeaders(line, options) : CreateDefaultHeaders(line, options);
-
-                    try
-                    {
-                        headerLookup = CreateHeaderLookup(headers, options);
-                    }
-                    catch (ArgumentException)
-                    {
-                        throw new InvalidOperationException("Duplicate headers detected in HeaderPresent mode. If you don't have a header you can set the HeaderMode to HeaderAbsent.");
-                    }
-
-                    var aliases = options.Aliases;
-                    if (aliases != null)
-                    {
-                        foreach (var aliasGroup in aliases)
-                        {
-                            var groupIndex = -1;
-                            foreach (var alias in aliasGroup)
-                            {
-                                if (headerLookup.TryGetValue(alias, out var aliasIndex))
-                                {
-                                    if (groupIndex != -1)
-                                        throw new InvalidOperationException("Found multiple matches within alias group: " + string.Join(";", aliasGroup));
-
-                                    groupIndex = aliasIndex;
-                                }
-                            }
-
-                            if (groupIndex != -1)
-                            {
-                                foreach (var alias in aliasGroup)
-                                    headerLookup[alias] = groupIndex;
-                            }
-                        }
-                    }
-
-                    if (skipInitialLine)
+                    if (options.HeaderMode == HeaderMode.HeaderPresent)
                         continue;
                 }
 
-                var isFirstDataLineInHeaderAbsentMode = options.HeaderMode == HeaderMode.HeaderAbsent && index == (options.RowsToSkip + 1);
-                if (options.AllowNewLineInEnclosedFieldValues && !isFirstDataLineInHeaderAbsentMode)
-                {
-                    rawSplit = options.Splitter.Split(line, options, headers!.Length);
-                    while (rawSplit.Length > 0 && CsvLineSplitter.IsUnterminatedQuotedValue(rawSplit[rawSplit.Length - 1].AsSpan(), options))
-                    {
-                        if (!source.TryReadLine(out var nextLine, out _))
-                            break;
-
-                        line = source.Concat(line, options.NewLine, nextLine, out lineString);
-                        rawSplit = options.Splitter.Split(line, options, headers!.Length);
-                    }
-                }
-
-                yield return factory.Create(headers, headerLookup, index, line, lineString, rawSplit, options);
+                yield return factory.Create(headers, headerLookup, index, line, lineString, options);
             }
         }
 
@@ -345,7 +249,7 @@ namespace Csv
             where TFactory : struct, IRowFactory<TRow>
             where TRow : class
         {
-            Debug.Assert(options.Splitter == null, "CsvOptions cannot be reused across enumerations. Create a new instance.");
+            options = options.CloneForEnumeration();
 
             var index = 0;
             MemoryText[]? headers = null;
@@ -363,89 +267,96 @@ namespace Csv
                 if (index <= options.RowsToSkip || options.SkipRow?.Invoke(line, index) == true)
                     continue;
 
-                MemoryText[]? rawSplit = null;
-
                 if (headers == null || headerLookup == null)
-                {
                     InitializeOptions(line.AsSpan(), options);
-                    var skipInitialLine = options.HeaderMode == HeaderMode.HeaderPresent;
 
-                    // HeaderAbsent + multiline: complete the first data line before deriving column count,
-                    // otherwise the headers are sized to a partial record. The yield loop below detects this
-                    // case via index == RowsToSkip + 1 and skips its own multiline pass to avoid double-reading.
-                    if (!skipInitialLine && options.AllowNewLineInEnclosedFieldValues)
-                    {
-                        rawSplit = options.Splitter.Split(line, options);
-
-                        while (rawSplit.Length > 0 && CsvLineSplitter.IsUnterminatedQuotedValue(rawSplit[rawSplit.Length - 1].AsSpan(), options))
-                        {
-                            var (nextOk, nextLine, _) = await source.TryReadLineAsync(ct).ConfigureAwait(false);
-                            if (!nextOk)
-                                break;
-
-                            line = source.Concat(line, options.NewLine, nextLine, out lineString);
-                            rawSplit = options.Splitter.Split(line, options);
-                        }
-                    }
-
-                    headers = skipInitialLine ? GetHeaders(line, options) : CreateDefaultHeaders(line, options);
-
-                    try
-                    {
-                        headerLookup = CreateHeaderLookup(headers, options);
-                    }
-                    catch (ArgumentException)
-                    {
-                        throw new InvalidOperationException("Duplicate headers detected in HeaderPresent mode. If you don't have a header you can set the HeaderMode to HeaderAbsent.");
-                    }
-
-                    var aliases = options.Aliases;
-                    if (aliases != null)
-                    {
-                        foreach (var aliasGroup in aliases)
-                        {
-                            var groupIndex = -1;
-                            foreach (var alias in aliasGroup)
-                            {
-                                if (headerLookup.TryGetValue(alias, out var aliasIndex))
-                                {
-                                    if (groupIndex != -1)
-                                        throw new InvalidOperationException("Found multiple matches within alias group: " + string.Join(";", aliasGroup));
-
-                                    groupIndex = aliasIndex;
-                                }
-                            }
-
-                            if (groupIndex != -1)
-                            {
-                                foreach (var alias in aliasGroup)
-                                    headerLookup[alias] = groupIndex;
-                            }
-                        }
-                    }
-
-                    if (skipInitialLine)
-                        continue;
-                }
-
-                var isFirstDataLineInHeaderAbsentMode = options.HeaderMode == HeaderMode.HeaderAbsent && index == (options.RowsToSkip + 1);
-                if (options.AllowNewLineInEnclosedFieldValues && !isFirstDataLineInHeaderAbsentMode)
+                if (options.AllowNewLineInEnclosedFieldValues && ContinuesOnNextLine(line, options, out var scanner))
                 {
-                    rawSplit = options.Splitter.Split(line, options, headers!.Length);
-                    while (rawSplit.Length > 0 && CsvLineSplitter.IsUnterminatedQuotedValue(rawSplit[rawSplit.Length - 1].AsSpan(), options))
+                    var record = new StringBuilder().Append(line);
+                    while (scanner.IsInsideQuotes)
                     {
                         var (nextOk, nextLine, _) = await source.TryReadLineAsync(ct).ConfigureAwait(false);
                         if (!nextOk)
                             break;
 
-                        line = source.Concat(line, options.NewLine, nextLine, out lineString);
-                        rawSplit = options.Splitter.Split(line, options, headers!.Length);
+                        AppendLine(record, ref scanner, nextLine, options);
                     }
+
+                    lineString = record.ToString();
+                    line = lineString.AsMemory();
                 }
 
-                yield return factory.Create(headers, headerLookup, index, line, lineString, rawSplit, options);
+                if (headers == null || headerLookup == null)
+                {
+                    headers = CreateHeaders(line, options, out headerLookup);
+
+                    if (options.HeaderMode == HeaderMode.HeaderPresent)
+                        continue;
+                }
+
+                yield return factory.Create(headers, headerLookup, index, line, lineString, options);
             }
         }
 #endif
+
+        // A multiline record is collected in a StringBuilder while the scanner resumes where it left off,
+        // so a record spanning many lines costs time and memory linear in its length.
+        private static bool ContinuesOnNextLine(MemoryText line, CsvOptions options, out CsvLineSplitter.RecordScanner scanner)
+        {
+            scanner = new CsvLineSplitter.RecordScanner(options);
+            scanner.Feed(line.AsSpan());
+            return scanner.IsInsideQuotes;
+        }
+
+        private static void AppendLine(StringBuilder record, ref CsvLineSplitter.RecordScanner scanner, MemoryText nextLine, CsvOptions options)
+        {
+            record.Append(options.NewLine).Append(nextLine);
+            scanner.Feed(options.NewLine.AsSpan());
+            scanner.Feed(nextLine.AsSpan());
+        }
+
+        // Builds the headers from the first record: its fields in HeaderPresent mode, Column1..n otherwise.
+        // The lookup maps every header (and every alias of a header) to its column index.
+        private static MemoryText[] CreateHeaders(MemoryText line, CsvOptions options, out Dictionary<string, int> headerLookup)
+        {
+            var headers = options.HeaderMode == HeaderMode.HeaderPresent ? GetHeaders(line, options) : CreateDefaultHeaders(line, options);
+
+            try
+            {
+                headerLookup = CreateHeaderLookup(headers, options);
+            }
+            catch (ArgumentException)
+            {
+                throw new InvalidOperationException("Duplicate headers detected in HeaderPresent mode. If you don't have a header you can set the HeaderMode to HeaderAbsent.");
+            }
+
+            var aliases = options.Aliases;
+            if (aliases != null)
+            {
+                foreach (var aliasGroup in aliases)
+                {
+                    var groupIndex = -1;
+                    foreach (var alias in aliasGroup)
+                    {
+                        if (headerLookup.TryGetValue(alias, out var aliasIndex))
+                        {
+                            // Several aliases may name the same column (e.g. under a case-insensitive comparer)
+                            if (groupIndex != -1 && groupIndex != aliasIndex)
+                                throw new InvalidOperationException("Found multiple matches within alias group: " + string.Join(";", aliasGroup));
+
+                            groupIndex = aliasIndex;
+                        }
+                    }
+
+                    if (groupIndex != -1)
+                    {
+                        foreach (var alias in aliasGroup)
+                            headerLookup[alias] = groupIndex;
+                    }
+                }
+            }
+
+            return headers;
+        }
     }
 }

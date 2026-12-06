@@ -98,26 +98,21 @@ namespace Csv
             return new MemoryText(chars, 0, written);
         }
 
+        // Line breaks are \n, \r\n or a lone \r, as with TextReader.ReadLine.
         internal static MemoryText ReadLine(this MemoryText reader, ref int position)
         {
             var begin = position;
-            var end = position;
-
-            var span = reader.Span;
-            for (; position < reader.Length; position++, end = position)
+            var rest = reader.Span[begin..];
+            var lineLength = rest.IndexOfAny('\n', '\r');
+            if (lineLength < 0)
             {
-                if (span[position] == '\n')
-                {
-                    if (position > 0 && span[position - 1] == '\r')
-                        end = position - 1;
-
-                    position++;
-
-                    break;
-                }
+                position = reader.Length;
+                return reader[begin..];
             }
 
-            return reader[begin..end];
+            var isCrLf = rest[lineLength] == '\r' && lineLength + 1 < rest.Length && rest[lineLength + 1] == '\n';
+            position = begin + lineLength + (isCrLf ? 2 : 1);
+            return reader.Slice(begin, lineLength);
         }
 
         /// <summary>
@@ -133,13 +128,6 @@ namespace Csv
         internal static SpanText AsSpan(this MemoryText str)
         {
             return str.Span;
-        }
-
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static MemoryText Concat(MemoryText str1, string str2, MemoryText str3)
-        {
-            return string.Concat(str1.Span, str2.AsSpan(), str3.Span).AsMemory();
         }
     }
 #else
@@ -162,12 +150,6 @@ namespace Csv
         public static MemoryText AsMemory(this string str)
         {
             return str;
-        }
-
-        [MethodImpl((MethodImplOptions)256 /*MethodImplOptions.AggressiveInlining*/)]
-        public static MemoryText Concat(MemoryText str1, string str2, MemoryText str3)
-        {
-            return (str1 + str2 + str3);
         }
     }
 

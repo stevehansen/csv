@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Multiline quoted fields split into separate rows when an escaped quote (`""` or `\"`) was followed by more text before the line break
+- Multiline quoted headers not joined in `HeaderPresent` mode
+- With `AllowBackSlashToEscapeQuote`, an escaped backslash before the closing quote (`"a\\",b`) swallowing the next column
+- Separator auto-detection picking `;` or tab from inside a quoted value (e.g. `"Name;Alias",Age`)
+- `CsvOptions` can now be reused and read results re-enumerated: each enumeration works on its own copy, so a detected separator no longer carries over to later inputs (previously a `Debug.Assert`)
+- `ReadFromMemory` (and other memory-based reads) treating a lone `\r` as part of the line instead of a line break
+- `AutoRenameHeaders` generating a name that collides with another header (`A,A,A2` now gives `A,A3,A2`)
+- `GetBlock`: default `col_length` returned no columns, and a short source row threw; the block's `LineHasColumn` now reflects its own cells
+- Single-quoted values (`AllowSingleQuoteToEncloseFieldValues`) not unescaping `''` (or `\'` with backslash escaping)
+- Aliases throwing a duplicate-header error when the comparer is case-insensitive and two aliases differ only by case
+- `TrimData` not trimming Unicode whitespace such as a non-breaking space before an opening quote
+- Thread-safe lazy parsing of a row's values when one `ICsvLine` is read from several threads
+- `CsvWriter.WriteAsync` ignoring a cancellation token between rows (and for already-cancelled tokens)
+- `CsvWriter.WriteToBuffer` and `CsvBufferWriter.WriteCsv` not padding short rows to the column count like `CsvWriter.Write`
+- `CsvWriter`/`CsvBufferWriter` output that the reader dropped on re-read: a first cell starting with `#` (comment by default) and the empty cell of a one-column row are now quoted
+- `CsvBufferWriter`: a single write larger than `MaxBufferSize` failing, a pooled buffer leaking, `ClearBuffers` not applied on every return, `Advance` before `GetSpan` throwing `NullReferenceException`, and use after `Dispose` not throwing
+
+### Performance
+- Multiline quoted fields are now parsed in linear time; each extra line used to re-concatenate and re-scan the whole record (quadratic)
+- `TrimData` no longer re-scans a field at every quote (quadratic on quote-heavy fields)
+
 ## [3.0.0] - 2026-11-02
 
 ### Changed

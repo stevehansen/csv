@@ -35,6 +35,11 @@ namespace Csv
         private static readonly char[] QuoteTriggerCharsArray = { '\'', '\n', '\r' };
 #endif
 
+        // CsvReader skips rows that are empty or start with '#' by default (CsvOptions.SkipRow). Quoting such a
+        // first cell (a '#' value, or the empty value of a one-column row) keeps the row when it is read back.
+        internal static bool MustQuoteForReader(SpanText cell, int index, int columnCount)
+            => index == 0 && (cell.Length > 0 ? cell[0] == '#' : columnCount == 1);
+
         /// <summary>
         /// Writes the lines to the writer without headers. Column count is determined from the first data line.
         /// </summary>
@@ -214,17 +219,19 @@ namespace Csv
 
             if (!skipHeaderRow && headers.Length > 0)
             {
-                if (!WriteLineToBuffer(buffer.Slice(pos), headers, separator, out var lineWritten))
+                if (!WriteLineToBuffer(buffer.Slice(pos), headers, headers.Length, separator, out var lineWritten))
                     return false;
                 pos += lineWritten;
             }
 
+            // Like Write: every row has the header's column count (or the first row's when there are no headers)
+            var columnCount = headers.Length > 0 ? headers.Length : lines.Length > 0 ? lines[0].Length : 0;
             foreach (var line in lines)
             {
                 if (pos >= buffer.Length)
                     return false;
                 
-                if (!WriteLineToBuffer(buffer.Slice(pos), line.AsSpan(), separator, out var lineWritten))
+                if (!WriteLineToBuffer(buffer.Slice(pos), line.AsSpan(), columnCount, separator, out var lineWritten))
                     return false;
                 pos += lineWritten;
             }
@@ -266,19 +273,16 @@ namespace Csv
 
             if (!skipHeaderRow)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 await WriteLineAsync(writer, headers!, headers!.Length, separator).ConfigureAwait(false);
             }
 
-            using var lineEnumerator = lines.GetEnumerator();
-            if (!lineEnumerator.MoveNext())
-                return;
-            var columnCount = headers?.Length ?? lineEnumerator.Current.Length;
-            await WriteLineAsync(writer, lineEnumerator.Current, columnCount, separator).ConfigureAwait(false);
-
-            while (lineEnumerator.MoveNext())
+            int? columnCount = headers?.Length;
+            foreach (var line in lines)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await WriteLineAsync(writer, lineEnumerator.Current, columnCount, separator).ConfigureAwait(false);
+                columnCount ??= line.Length;
+                await WriteLineAsync(writer, line, columnCount.Value, separator).ConfigureAwait(false);
             }
         }
 
@@ -325,33 +329,16 @@ namespace Csv
 
             if (!skipHeaderRow)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 await WriteLineAsync(writer, headers!, headers!.Length, separator).ConfigureAwait(false);
             }
 
-            var enumerator = lines.GetAsyncEnumerator(cancellationToken);
-            try
+            int? columnCount = headers?.Length;
+            await foreach (var line in lines.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                if (!await enumerator.MoveNextAsync().ConfigureAwait(false))
-                    return;
-                var columnCount = headers?.Length ?? enumerator.Current.Length;
-                await WriteLineAsync(writer, enumerator.Current, columnCount, separator).ConfigureAwait(false);
-                if (cancellationToken.CanBeCanceled)
-                {
-                    while (await enumerator.MoveNextAsync().ConfigureAwait(false))
-                    {
-                        await WriteLineAsync(writer, enumerator.Current, columnCount, separator).ConfigureAwait(false);
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
-                }
-                else
-                {
-                    while (await enumerator.MoveNextAsync().ConfigureAwait(false))
-                        await WriteLineAsync(writer, enumerator.Current, columnCount, separator).ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                await enumerator.DisposeAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                columnCount ??= line.Length;
+                await WriteLineAsync(writer, line, columnCount.Value, separator).ConfigureAwait(false);
             }
         }
 
@@ -418,33 +405,16 @@ namespace Csv
 
             if (!skipHeaderRow)
             {
-                WriteLineMemory(writer, headers!, headers!.Length, separator);
+                cancellationToken.ThrowIfCancellationRequested();
+                await WriteLineMemoryAsync(writer, headers!, headers!.Length, separator, cancellationToken).ConfigureAwait(false);
             }
 
-            var enumerator = lines.GetAsyncEnumerator(cancellationToken);
-            try
+            int? columnCount = headers?.Length;
+            await foreach (var line in lines.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
-                if (!await enumerator.MoveNextAsync())
-                    return;
-                var columnCount = headers?.Length ?? enumerator.Current.Length;
-                WriteLineMemory(writer, enumerator.Current, columnCount, separator);
-                if (cancellationToken.CanBeCanceled)
-                {
-                    while (await enumerator.MoveNextAsync())
-                    {
-                        WriteLineMemory(writer, enumerator.Current, columnCount, separator);
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
-                }
-                else
-                {
-                    while (await enumerator.MoveNextAsync())
-                        WriteLineMemory(writer, enumerator.Current, columnCount, separator);
-                }
-            }
-            finally
-            {
-                await enumerator.DisposeAsync();
+                cancellationToken.ThrowIfCancellationRequested();
+                columnCount ??= line.Length;
+                await WriteLineMemoryAsync(writer, line, columnCount.Value, separator, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -479,28 +449,25 @@ namespace Csv
                 if (i > 0)
                     writer.Write(separator);
 
-                if (i < data.Length)
-                {
+                var cell = i < data.Length ? data[i] ?? string.Empty : string.Empty;
 #if NET8_0_OR_GREATER
-                    WriteCellMemory(writer, (data[i] ?? string.Empty).AsSpan(), separator);
+                WriteCellMemory(writer, cell.AsSpan(), separator, MustQuoteForReader(cell.AsSpan(), i, columnCount));
 #else
-                    var mustQuote = false;
-                    var cell = data[i] ?? string.Empty;
-                    if (cell.Contains("\""))
-                    {
-                        mustQuote = true;
-                        cell = cell.Replace("\"", "\"\"");
-                    }
-                    else if (cell.IndexOf(separator) >= 0 || cell.IndexOfAny(QuoteTriggerCharsArray) >= 0)
-                        mustQuote = true;
-
-                    if (mustQuote)
-                        writer.Write('"');
-                    writer.Write(cell);
-                    if (mustQuote)
-                        writer.Write('"');
-#endif
+                var mustQuote = MustQuoteForReader(cell, i, columnCount);
+                if (cell.Contains("\""))
+                {
+                    mustQuote = true;
+                    cell = cell.Replace("\"", "\"\"");
                 }
+                else if (cell.IndexOf(separator) >= 0 || cell.IndexOfAny(QuoteTriggerCharsArray) >= 0)
+                    mustQuote = true;
+
+                if (mustQuote)
+                    writer.Write('"');
+                writer.Write(cell);
+                if (mustQuote)
+                    writer.Write('"');
+#endif
             }
 
             writer.WriteLine();
@@ -513,9 +480,8 @@ namespace Csv
                 if (i > 0)
                     await writer.WriteAsync(separator).ConfigureAwait(false);
 
-                if (i < data.Length)
                 {
-                    var cell = data[i] ?? string.Empty;
+                    var cell = i < data.Length ? data[i] ?? string.Empty : string.Empty;
 #if NET8_0_OR_GREATER
                     var containsQuote = cell.Contains('"');
 #else
@@ -560,9 +526,9 @@ namespace Csv
                         await writer.WriteAsync('"').ConfigureAwait(false);
                     }
 #if NET8_0_OR_GREATER
-                    else if (cell.Contains(separator) || cell.AsSpan().IndexOfAny(QuoteTriggerChars) >= 0)
+                    else if (cell.Contains(separator) || cell.AsSpan().IndexOfAny(QuoteTriggerChars) >= 0 || MustQuoteForReader(cell.AsSpan(), i, columnCount))
 #else
-                    else if (cell.IndexOf(separator) >= 0 || cell.IndexOfAny(QuoteTriggerCharsArray) >= 0)
+                    else if (cell.IndexOf(separator) >= 0 || cell.IndexOfAny(QuoteTriggerCharsArray) >= 0 || MustQuoteForReader(cell, i, columnCount))
 #endif
                     {
                         await writer.WriteAsync('"').ConfigureAwait(false);
@@ -588,11 +554,8 @@ namespace Csv
                 if (i > 0)
                     writer.Write(separator);
 
-                if (i < data.Length)
-                {
-                    var cell = data[i];
-                    WriteCellMemory(writer, cell.Span, separator);
-                }
+                var cell = i < data.Length ? data[i].Span : default;
+                WriteCellMemory(writer, cell, separator, MustQuoteForReader(cell, i, columnCount));
             }
 
             writer.WriteLine();
@@ -605,18 +568,55 @@ namespace Csv
                 if (i > 0)
                     writer.Write(separator);
 
-                if (i < data.Length)
-                {
-                    var cell = data[i];
-                    WriteCellMemory(writer, cell.Span, separator);
-                }
+                var cell = i < data.Length ? data[i].Span : default;
+                WriteCellMemory(writer, cell, separator, MustQuoteForReader(cell, i, columnCount));
             }
 
             writer.WriteLine();
         }
 
+        private static async Task WriteLineMemoryAsync(TextWriter writer, ReadOnlyMemory<char>[] data, int columnCount, char separator, CancellationToken cancellationToken)
+        {
+            for (var i = 0; i < columnCount; i++)
+            {
+                if (i > 0)
+                    await writer.WriteAsync(separator).ConfigureAwait(false);
+
+                var cell = i < data.Length ? data[i] : ReadOnlyMemory<char>.Empty;
+                var quote = cell.Span.IndexOf('"');
+                if (quote >= 0)
+                {
+                    await writer.WriteAsync('"').ConfigureAwait(false);
+
+                    // Write each segment up to and including a quote, then double that quote
+                    do
+                    {
+                        await writer.WriteAsync(cell[..(quote + 1)], cancellationToken).ConfigureAwait(false);
+                        await writer.WriteAsync('"').ConfigureAwait(false);
+                        cell = cell[(quote + 1)..];
+                        quote = cell.Span.IndexOf('"');
+                    } while (quote >= 0);
+
+                    await writer.WriteAsync(cell, cancellationToken).ConfigureAwait(false);
+                    await writer.WriteAsync('"').ConfigureAwait(false);
+                }
+                else if (MustQuoteForReader(cell.Span, i, columnCount) || cell.Span.Contains(separator) || cell.Span.IndexOfAny(QuoteTriggerChars) >= 0)
+                {
+                    await writer.WriteAsync('"').ConfigureAwait(false);
+                    await writer.WriteAsync(cell, cancellationToken).ConfigureAwait(false);
+                    await writer.WriteAsync('"').ConfigureAwait(false);
+                }
+                else
+                {
+                    await writer.WriteAsync(cell, cancellationToken).ConfigureAwait(false);
+                }
+            }
+
+            await writer.WriteLineAsync().ConfigureAwait(false);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static void WriteCellMemory(TextWriter writer, ReadOnlySpan<char> cell, char separator)
+        private static void WriteCellMemory(TextWriter writer, ReadOnlySpan<char> cell, char separator, bool forceQuote)
         {
             var quote = cell.IndexOf('"');
             if (quote >= 0)
@@ -635,7 +635,7 @@ namespace Csv
                 writer.Write(cell);
                 writer.Write('"');
             }
-            else if (cell.Contains(separator) || cell.IndexOfAny(QuoteTriggerChars) >= 0)
+            else if (forceQuote || cell.Contains(separator) || cell.IndexOfAny(QuoteTriggerChars) >= 0)
             {
                 writer.Write('"');
                 writer.Write(cell);
@@ -647,12 +647,12 @@ namespace Csv
             }
         }
 
-        private static bool WriteLineToBuffer(Span<char> buffer, ReadOnlySpan<ReadOnlyMemory<char>> data, char separator, out int written)
+        private static bool WriteLineToBuffer(Span<char> buffer, ReadOnlySpan<ReadOnlyMemory<char>> data, int columnCount, char separator, out int written)
         {
             written = 0;
             var pos = 0;
 
-            for (var i = 0; i < data.Length; i++)
+            for (var i = 0; i < columnCount; i++)
             {
                 if (i > 0)
                 {
@@ -661,8 +661,8 @@ namespace Csv
                     buffer[pos++] = separator;
                 }
 
-                var cell = data[i].Span;
-                if (!WriteCellToBuffer(buffer.Slice(pos), cell, separator, out var cellWritten))
+                var cell = i < data.Length ? data[i].Span : default;
+                if (!WriteCellToBuffer(buffer.Slice(pos), cell, separator, MustQuoteForReader(cell, i, columnCount), out var cellWritten))
                     return false;
                 pos += cellWritten;
             }
@@ -677,13 +677,13 @@ namespace Csv
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static bool WriteCellToBuffer(Span<char> buffer, ReadOnlySpan<char> cell, char separator, out int written)
+        private static bool WriteCellToBuffer(Span<char> buffer, ReadOnlySpan<char> cell, char separator, bool forceQuote, out int written)
         {
             written = 0;
             var pos = 0;
 
             var needsQuoteEscape = cell.Contains('"');
-            var needsQuoting = cell.Contains(separator) || cell.IndexOfAny(QuoteTriggerChars) >= 0;
+            var needsQuoting = forceQuote || cell.Contains(separator) || cell.IndexOfAny(QuoteTriggerChars) >= 0;
             var mustQuote = needsQuoteEscape || needsQuoting;
 
             if (mustQuote)
